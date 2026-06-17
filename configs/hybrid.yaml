@@ -1,0 +1,38 @@
+model:
+  name: "hybrid"
+  optical_channels: 3         # RGB/NIR bands
+  sar_channels: 2             # VV, VH
+  temporal_channels: 3        # previous clear image
+  mask_channels: 1            # cloud mask
+  out_channels: 3
+  embed_dim: 256
+  num_heads: 8
+  num_attention_layers: 4
+  dropout: 0.1
+
+training:
+  batch_size: 4               # smaller due to larger model
+  patch_size: 256
+  num_epochs: 100
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  scheduler: "cosine"
+  warmup_epochs: 10
+  mixed_precision: true
+  gradient_clip: 0.5
+
+  checkpoint_dir: "models/checkpoints/hybrid"
+  save_every: 5
+  early_stopping_patience: 15
+
+  loss:
+    l1_weight: 1.0
+    perceptual_weight: 0.2
+    ssim_weight: 0.5
+    sam_weight: 0.3            # spectral angle mapper loss
+    adversarial_weight: 0.1
+
+logging:
+  wandb: true
+  log_every: 10
+  viz_every: 50

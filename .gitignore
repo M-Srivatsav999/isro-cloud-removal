@@ -1,0 +1,47 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+
+# Data (too large for git)
+data/raw/
+data/processed/
+data/synthetic/
+*.tif
+*.tiff
+*.h5
+*.hdf5
+
+# Models (too large for git)
+models/checkpoints/
+*.pt
+*.pth
+*.onnx
+
+# Environment
+.env
+*.env
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# VS Code
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Wandb
+wandb/

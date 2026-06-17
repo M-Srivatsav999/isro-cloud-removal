@@ -1,0 +1,41 @@
+data:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  synthetic_dir: "data/synthetic"
+  output_dir: "data/outputs"
+
+  # LISS-IV sensor specs
+  lissiv:
+    bands: [2, 3, 4]          # Green, Red, NIR
+    resolution: 5.8            # meters
+    bit_depth: 10
+    nodata_value: 0
+
+  # Sentinel-2 matching bands
+  sentinel2:
+    bands: ["B03", "B04", "B08"]   # Green, Red, NIR
+    resolution: 10.0
+    bit_depth: 16
+
+  # Sentinel-1 SAR
+  sentinel1:
+    polarization: ["VV", "VH"]
+    resolution: 10.0
+
+  # Patch generation
+  patches:
+    size: 256
+    overlap: 32
+    min_cloud_coverage: 0.10   # skip patches with <10% cloud
+    max_cloud_coverage: 0.90   # skip patches with >90% cloud
+
+  # Train/val/test split
+  splits:
+    train: 0.70
+    val: 0.15
+    test: 0.15
+
+  # Normalization
+  normalization:
+    method: "minmax"           # minmax or zscore
+    clip_percentile: 2.0       # clip outliers

@@ -1,0 +1,33 @@
+model:
+  name: "baseline_unet"
+  in_channels: 4              # 3 bands + 1 mask
+  out_channels: 3             # 3 reconstructed bands
+  features: [64, 128, 256, 512]
+  dropout: 0.2
+
+training:
+  batch_size: 8
+  patch_size: 256
+  num_epochs: 50
+  learning_rate: 0.0002
+  weight_decay: 0.0001
+  scheduler: "cosine"
+  warmup_epochs: 5
+  mixed_precision: true
+  gradient_clip: 1.0
+
+  # Checkpointing
+  checkpoint_dir: "models/checkpoints/baseline"
+  save_every: 5
+  early_stopping_patience: 10
+
+  # Loss weights
+  loss:
+    l1_weight: 1.0
+    perceptual_weight: 0.1
+    ssim_weight: 0.5
+
+logging:
+  wandb: true
+  log_every: 10
+  viz_every: 100
