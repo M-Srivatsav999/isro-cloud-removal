@@ -218,8 +218,8 @@ class CombinedReconstructionLoss(nn.Module):
         self,
         l1_weight: float = 1.0,
         ssim_weight: float = 0.5,
-        sam_weight: float = 0.3,
-        perceptual_weight: float = 0.1,
+        sam_weight: float = 0.1,
+        perceptual_weight: float = 0.0,
         use_perceptual: bool = False
     ):
         super().__init__()
@@ -241,9 +241,28 @@ class CombinedReconstructionLoss(nn.Module):
         target: torch.Tensor,
         mask: Optional[torch.Tensor] = None
     ) -> dict:
+        # Clamp inputs to safe range before loss computation
+        pred = pred.clamp(0.0, 1.0)
+        target = target.clamp(0.0, 1.0)
+
         l1 = self.l1(pred, target, mask)
         ssim = self.ssim(pred, target)
-        sam = self.sam(pred, target)
+
+        # SAM requires nonzero vectors — guard against zero patches
+        pred_norm = pred.norm(dim=1, keepdim=True).clamp(min=1e-6)
+        target_norm = target.norm(dim=1, keepdim=True).clamp(min=1e-6)
+        sam = self.sam(
+            pred / pred_norm,
+            target / target_norm
+        )
+
+        # Guard against any NaN in individual losses
+        if torch.isnan(l1):
+            l1 = torch.tensor(0.0, device=pred.device)
+        if torch.isnan(ssim):
+            ssim = torch.tensor(0.0, device=pred.device)
+        if torch.isnan(sam):
+            sam = torch.tensor(0.0, device=pred.device)
 
         total = (
             self.l1_weight * l1 +

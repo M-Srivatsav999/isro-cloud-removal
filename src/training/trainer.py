@@ -1,13 +1,15 @@
 """
-Training loop for cloud mask U-Net.
-Handles: training, validation, checkpointing, early stopping.
+Trainer for reconstruction models (Baseline U-Net and Hybrid).
+Handles: training loop, validation, checkpointing, early stopping.
 """
 
 import os
 import time
+import json
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
@@ -15,7 +17,7 @@ from typing import Dict, Optional
 from tqdm import tqdm
 
 from src.training.config import TrainingConfig
-from src.models.losses import BCEDiceLoss
+from src.models.losses import CombinedReconstructionLoss
 
 
 class EarlyStopping:
@@ -70,7 +72,9 @@ class CloudMaskTrainer:
             eta_min=config.learning_rate * 0.01
         )
 
-        self.criterion = BCEDiceLoss(bce_weight=0.5, dice_weight=0.5)
+        # Use CombinedReconstructionLoss from src.models.losses
+        # (replaces undefined BCEDiceLoss)
+        self.criterion = CombinedReconstructionLoss(bce_weight=0.5, dice_weight=0.5)
         self.early_stopping = EarlyStopping(
             patience=config.early_stopping_patience
         )
