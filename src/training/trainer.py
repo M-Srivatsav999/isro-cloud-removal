@@ -17,7 +17,7 @@ from typing import Dict, Optional
 from tqdm import tqdm
 
 from src.training.config import TrainingConfig
-from src.models.losses import CombinedReconstructionLoss
+from src.models.losses import BCEDiceLoss
 
 
 class EarlyStopping:
@@ -74,7 +74,7 @@ class CloudMaskTrainer:
 
         # Use CombinedReconstructionLoss from src.models.losses
         # (replaces undefined BCEDiceLoss)
-        self.criterion = CombinedReconstructionLoss(bce_weight=0.5, dice_weight=0.5)
+        self.criterion = BCEDiceLoss(bce_weight=0.5, dice_weight=0.5)
         self.early_stopping = EarlyStopping(
             patience=config.early_stopping_patience
         )
