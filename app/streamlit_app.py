@@ -120,7 +120,7 @@ def load_models():
 
     # Cloud mask model
     mask_ckpt = "models/checkpoints/cloud_mask/best_model.pt"
-    mask_model = CloudMaskUNet(features=[32, 64, 128, 256])
+    mask_model = CloudMaskUNet(features=[64, 128, 256, 512])
     if os.path.exists(mask_ckpt):
         ckpt = torch.load(mask_ckpt, map_location=device, weights_only=False)
         mask_model.load_state_dict(ckpt["model_state"])
@@ -129,7 +129,7 @@ def load_models():
 
     # Baseline reconstruction
     baseline_ckpt = "models/checkpoints/baseline_recon/best_model.pt"
-    baseline = BaselineReconstructionUNet(features=[32, 64, 128, 256])
+    baseline = BaselineReconstructionUNet(features=[64, 128, 256, 512])
     if os.path.exists(baseline_ckpt):
         ckpt = torch.load(
             baseline_ckpt, map_location=device, weights_only=False
@@ -141,7 +141,7 @@ def load_models():
     # Hybrid model
     hybrid_ckpt = "models/checkpoints/hybrid_recon/best_model.pt"
     hybrid = HybridCloudRemovalModel(
-        features=[32, 64, 128, 256], embed_dim=128, num_heads=4
+        features=[64, 128, 256, 512], embed_dim=128, num_heads=4
     )
     if os.path.exists(hybrid_ckpt):
         ckpt = torch.load(
