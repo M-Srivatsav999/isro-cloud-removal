@@ -17,17 +17,20 @@ training:
   gradient_clip: 1.0
 
   # Checkpointing
-  checkpoint_dir: "models/checkpoints/baseline"
+  checkpoint_dir: "models/checkpoints/baseline_recon"
   save_every: 5
   early_stopping_patience: 10
 
   # Loss weights
   loss:
     l1_weight: 1.0
-    perceptual_weight: 0.1
+    perceptual_weight: 0.0
     ssim_weight: 0.5
+    sam_weight: 0.2
+    edge_weight: 0.15
+    use_perceptual: false
 
 logging:
-  wandb: true
+  wandb: false
   log_every: 10
   viz_every: 100

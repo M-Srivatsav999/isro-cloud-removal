@@ -1,33 +1,58 @@
 """
-PyTorch Dataset classes for cloud removal training.
+PyTorch Dataset classes for cloud removal training and inference.
 
-Two dataset modes:
-1. HDF5Dataset     - loads from preprocessed .h5 file (fast, for training)
-2. InferenceDataset - loads raw GeoTIFF for inference (no labels needed)
+Dataset modes:
+1. HDF5Dataset      - loads from preprocessed .h5 file (supports optional SAR & temporal)
+2. OnTheFlyDataset  - generates synthetic clouds on-the-fly from clear GeoTIFFs
+3. InferenceDataset - tiles raw GeoTIFFs for seamless large-scene inference
 """
 
+import os
+from typing import Optional, Tuple, Dict, List
+
+import h5py
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
-import h5py
-import os
-from typing import Optional, Tuple, Dict, List
-import albumentations as A
-from albumentations.pytorch import ToTensorV2
+
+try:
+    import albumentations as A
+    _HAS_ALBUMENTATIONS = True
+except ImportError:
+    A = None  # type: ignore
+    _HAS_ALBUMENTATIONS = False
 
 from src.data.synthetic_clouds import CloudSimulator
 from src.utils.geospatial import read_geotiff, normalize_image, tile_image
 
 
-# ─────────────────────────────────────────────
-# Augmentation pipelines
-# ─────────────────────────────────────────────
+class _NumpyGeoAugmenter:
+    """Lightweight deterministic-safe flip/rotate fallback when albumentations is absent."""
 
-def get_train_transforms(patch_size: int = 256) -> A.Compose:
+    def __call__(self, **kwargs):
+        out = dict(kwargs)
+        if np.random.rand() < 0.5:
+            out = {k: np.flip(v, axis=1).copy() for k, v in out.items()}
+        if np.random.rand() < 0.5:
+            out = {k: np.flip(v, axis=0).copy() for k, v in out.items()}
+        k_rot = int(np.random.randint(0, 4))
+        if k_rot > 0:
+            out = {k: np.rot90(v, k=k_rot, axes=(0, 1)).copy() for k, v in out.items()}
+        return out
+
+
+def get_train_transforms(patch_size: int = 256, include_aux: bool = False):
     """
-    Training augmentations.
-    Applied identically to cloudy, clear, and mask.
+    Training geometric augmentations applied identically to all spatial tensors.
     """
+    if not _HAS_ALBUMENTATIONS:
+        return _NumpyGeoAugmenter()
+
+    additional_targets = {"clear": "image", "mask": "image"}
+    if include_aux:
+        additional_targets["sar"] = "image"
+        additional_targets["temporal"] = "image"
+
     return A.Compose([
         A.HorizontalFlip(p=0.5),
         A.VerticalFlip(p=0.5),
@@ -40,34 +65,30 @@ def get_train_transforms(patch_size: int = 256) -> A.Compose:
             p=0.3,
             border_mode=0
         ),
-    ], additional_targets={
-        "clear": "image",
-        "mask": "image"
-    })
+    ], additional_targets=additional_targets)
 
 
-def get_val_transforms() -> A.Compose:
+def get_val_transforms(include_aux: bool = False):
     """Validation: no augmentation."""
-    return A.Compose([],
-        additional_targets={
-            "clear": "image",
-            "mask": "image"
-        }
-    )
+    if not _HAS_ALBUMENTATIONS:
+        return lambda **kwargs: kwargs
+    additional_targets = {"clear": "image", "mask": "image"}
+    if include_aux:
+        additional_targets["sar"] = "image"
+        additional_targets["temporal"] = "image"
+    return A.Compose([], additional_targets=additional_targets)
 
-
-# ─────────────────────────────────────────────
-# HDF5 Dataset (training + validation)
-# ─────────────────────────────────────────────
 
 class HDF5Dataset(Dataset):
     """
     Loads cloud removal training pairs from HDF5 file.
 
     HDF5 structure expected:
-        /cloudy : (N, C, H, W) float32
-        /clear  : (N, C, H, W) float32
-        /mask   : (N, 1, H, W) float32
+        /cloudy   : (N, C, H, W) float32
+        /clear    : (N, C, H, W) float32
+        /mask     : (N, 1, H, W) float32
+        /sar      : optional (N, 2, H, W) float32
+        /temporal : optional (N, C, H, W) float32
     """
 
     def __init__(
@@ -85,72 +106,65 @@ class HDF5Dataset(Dataset):
         self.augment = augment
         self.patch_size = patch_size
 
-        # Open once to get length, then close
-        # (reopen per worker in __getitem__ for multiprocessing safety)
         with h5py.File(h5_path, "r") as f:
             self.length = f["cloudy"].shape[0]
+            self.has_sar = "sar" in f
+            self.has_temporal = "temporal" in f
 
+        self.include_aux = self.has_sar and self.has_temporal
         self.transform = (
-            get_train_transforms(patch_size)
-            if augment else get_val_transforms()
+            get_train_transforms(patch_size, include_aux=self.include_aux)
+            if augment else get_val_transforms(include_aux=self.include_aux)
         )
 
-        print(f"HDF5Dataset [{split}]: {self.length} samples from {h5_path}")
+        print(
+            f"HDF5Dataset [{split}]: {self.length} samples from {h5_path}"
+            + (" (with SAR+temporal)" if self.include_aux else "")
+        )
 
     def __len__(self) -> int:
         return self.length
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        # Open HDF5 per call (safe for DataLoader multiprocessing)
         with h5py.File(self.h5_path, "r") as f:
-            cloudy = f["cloudy"][idx]   # (C, H, W)
-            clear = f["clear"][idx]     # (C, H, W)
-            mask = f["mask"][idx]       # (1, H, W)
+            cloudy = f["cloudy"][idx]
+            clear = f["clear"][idx]
+            mask = f["mask"][idx]
+            sar = f["sar"][idx] if self.has_sar else None
+            temporal = f["temporal"][idx] if self.has_temporal else None
 
-        # Convert to HWC for albumentations
-        cloudy_hwc = np.transpose(cloudy, (1, 2, 0))  # (H, W, C)
-        clear_hwc = np.transpose(clear, (1, 2, 0))    # (H, W, C)
-        mask_hwc = np.transpose(mask, (1, 2, 0))      # (H, W, 1)
+        cloudy_hwc = np.transpose(cloudy, (1, 2, 0))
+        clear_hwc = np.transpose(clear, (1, 2, 0))
+        mask_hwc = np.transpose(mask, (1, 2, 0))
 
         if self.augment:
-            transformed = self.transform(
-                image=cloudy_hwc,
-                clear=clear_hwc,
-                mask=mask_hwc
-            )
+            kwargs = {"image": cloudy_hwc, "clear": clear_hwc, "mask": mask_hwc}
+            if self.include_aux:
+                kwargs["sar"] = np.transpose(sar, (1, 2, 0))
+                kwargs["temporal"] = np.transpose(temporal, (1, 2, 0))
+            transformed = self.transform(**kwargs)
             cloudy_hwc = transformed["image"]
             clear_hwc = transformed["clear"]
             mask_hwc = transformed["mask"]
+            if self.include_aux:
+                sar = np.transpose(transformed["sar"], (2, 0, 1))
+                temporal = np.transpose(transformed["temporal"], (2, 0, 1))
 
-        # Back to CHW tensors
-        cloudy_t = torch.from_numpy(
-            np.transpose(cloudy_hwc, (2, 0, 1))
-        ).float()
-        clear_t = torch.from_numpy(
-            np.transpose(clear_hwc, (2, 0, 1))
-        ).float()
-        mask_t = torch.from_numpy(
-            np.transpose(mask_hwc, (2, 0, 1))
-        ).float()
-
-        return {
-            "cloudy": cloudy_t,   # (C, H, W)
-            "clear": clear_t,     # (C, H, W)
-            "mask": mask_t        # (1, H, W)
+        item = {
+            "cloudy": torch.from_numpy(np.transpose(cloudy_hwc, (2, 0, 1))).float(),
+            "clear": torch.from_numpy(np.transpose(clear_hwc, (2, 0, 1))).float(),
+            "mask": torch.from_numpy((np.transpose(mask_hwc, (2, 0, 1)) > 0.5).astype(np.float32)).float()
         }
+        if sar is not None:
+            item["sar"] = torch.from_numpy(np.ascontiguousarray(sar)).float()
+        if temporal is not None:
+            item["temporal"] = torch.from_numpy(np.ascontiguousarray(temporal)).float()
+        return item
 
-
-# ─────────────────────────────────────────────
-# On-the-fly Dataset (no preprocessing needed)
-# ─────────────────────────────────────────────
 
 class OnTheFlyDataset(Dataset):
     """
     Generates training samples on-the-fly from clear GeoTIFF images.
-    No preprocessing step needed — useful for quick experiments.
-
-    Loads clear images, generates synthetic clouds at runtime.
-    Slower than HDF5Dataset but requires no disk preprocessing.
     """
 
     def __init__(
@@ -171,22 +185,22 @@ class OnTheFlyDataset(Dataset):
             get_train_transforms(patch_size)
             if augment else get_val_transforms()
         )
-
-        # Build index: (image_idx, patch_idx)
         self.index = [
             (img_idx, patch_idx)
             for img_idx in range(len(image_paths))
             for patch_idx in range(patches_per_image)
         ]
 
-        print(f"OnTheFlyDataset: {len(self.index)} samples "
-              f"({len(image_paths)} images × {patches_per_image} patches)")
+        print(
+            f"OnTheFlyDataset: {len(self.index)} samples "
+            f"({len(image_paths)} images × {patches_per_image} patches)"
+        )
 
     def __len__(self) -> int:
         return len(self.index)
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        img_idx, patch_idx = self.index[idx]
+        img_idx, _ = self.index[idx]
         path = self.image_paths[img_idx]
 
         array, _ = read_geotiff(path)
@@ -195,16 +209,12 @@ class OnTheFlyDataset(Dataset):
 
         normalized = normalize_image(array, method="minmax")
 
-        # Random crop
         _, H, W = normalized.shape
         if H < self.patch_size or W < self.patch_size:
-            # Pad if needed
             pad_h = max(0, self.patch_size - H)
             pad_w = max(0, self.patch_size - W)
             normalized = np.pad(
-                normalized,
-                ((0, 0), (0, pad_h), (0, pad_w)),
-                mode="reflect"
+                normalized, ((0, 0), (0, pad_h), (0, pad_w)), mode="reflect"
             )
             _, H, W = normalized.shape
 
@@ -212,19 +222,13 @@ class OnTheFlyDataset(Dataset):
         col = np.random.randint(0, W - self.patch_size + 1)
         patch = normalized[:, row:row + self.patch_size, col:col + self.patch_size]
 
-        # Generate synthetic clouds
         cloudy, mask, clear = self.simulator.generate_sample(patch)
 
-        # Augment
         if self.augment:
-            cloudy_hwc = np.transpose(cloudy, (1, 2, 0))
-            clear_hwc = np.transpose(clear, (1, 2, 0))
-            mask_hwc = np.transpose(mask, (1, 2, 0))
-
             transformed = self.transform(
-                image=cloudy_hwc,
-                clear=clear_hwc,
-                mask=mask_hwc
+                image=np.transpose(cloudy, (1, 2, 0)),
+                clear=np.transpose(clear, (1, 2, 0)),
+                mask=np.transpose(mask, (1, 2, 0))
             )
             cloudy = np.transpose(transformed["image"], (2, 0, 1))
             clear = np.transpose(transformed["clear"], (2, 0, 1))
@@ -237,14 +241,9 @@ class OnTheFlyDataset(Dataset):
         }
 
 
-# ─────────────────────────────────────────────
-# Inference Dataset (no labels)
-# ─────────────────────────────────────────────
-
 class InferenceDataset(Dataset):
     """
-    For running inference on real cloudy GeoTIFF images.
-    Tiles the image into patches, returns patches + positions.
+    For running tiled inference on real cloudy GeoTIFF images of any size.
     """
 
     def __init__(
@@ -261,6 +260,8 @@ class InferenceDataset(Dataset):
         array, self.meta = read_geotiff(image_path)
         if array.shape[0] > 3:
             array = array[:3]
+        elif array.shape[0] == 1:
+            array = np.repeat(array, 3, axis=0)
 
         self.original_shape = array.shape
         self.normalized = normalize_image(array, method="minmax")
@@ -268,8 +269,10 @@ class InferenceDataset(Dataset):
             self.normalized, patch_size, overlap
         )
 
-        print(f"InferenceDataset: {len(self.patches)} patches "
-              f"from {os.path.basename(image_path)}")
+        print(
+            f"InferenceDataset: {len(self.patches)} patches "
+            f"from {os.path.basename(image_path)}"
+        )
 
     def __len__(self) -> int:
         return len(self.patches)
@@ -284,39 +287,33 @@ class InferenceDataset(Dataset):
         }
 
 
-# ─────────────────────────────────────────────
-# DataLoader factory
-# ─────────────────────────────────────────────
-
 def get_dataloaders(
     train_h5: str,
     val_h5: str,
     batch_size: int = 8,
     patch_size: int = 256,
-    num_workers: int = 0
+    num_workers: int = 0,
+    pin_memory: bool = False
 ) -> Tuple[DataLoader, DataLoader]:
     """
     Build train and val DataLoaders from HDF5 files.
-    num_workers=0 for Windows compatibility.
     """
-    train_ds = HDF5Dataset(train_h5, split="train", augment=True,
-                           patch_size=patch_size)
-    val_ds = HDF5Dataset(val_h5, split="val", augment=False,
-                         patch_size=patch_size)
+    train_ds = HDF5Dataset(train_h5, split="train", augment=True, patch_size=patch_size)
+    val_ds = HDF5Dataset(val_h5, split="val", augment=False, patch_size=patch_size)
 
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
-        pin_memory=False
+        pin_memory=pin_memory
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
-        pin_memory=False
+        pin_memory=pin_memory
     )
 
     return train_loader, val_loader

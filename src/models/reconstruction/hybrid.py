@@ -2,31 +2,31 @@
 Hybrid cloud removal model.
 
 Architecture:
-- CNN encoder for optical (cloudy) image
-- Optional SAR encoder with cross-attention fusion
-- Optional temporal encoder with difference fusion
-- CNN decoder with skip connections
-- Spectral refinement head
-
-This is our main model — technically stronger than a plain U-Net
-because it can use SAR and temporal auxiliary data when available,
-and falls back gracefully when they are not.
+- Optical CNN encoder (cloudy image + cloud mask)
+- Multi-scale ASPP + 2D Multi-Head Self-Attention bottleneck (provides
+  long-range spatial context even in optical-only mode!)
+- Optional SAR encoder with Cross-Attention Fusion
+- Optional Temporal encoder with Difference Fusion
+- CBAM-enhanced U-Net Decoder with skip connections
 """
+
+from typing import Optional, List
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional, List
 
 from src.models.reconstruction.attention import (
+    ASPP,
+    SelfAttentionBottleneck,
     CrossAttentionFusion,
     TemporalFusionBlock,
-    CBAM
+    CBAM,
 )
 
 
 class ConvBlock(nn.Module):
-    def __init__(self, in_ch, out_ch, dropout=0.0):
+    def __init__(self, in_ch: int, out_ch: int, dropout: float = 0.0):
         super().__init__()
         layers = [
             nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False),
@@ -40,22 +40,14 @@ class ConvBlock(nn.Module):
             layers.append(nn.Dropout2d(dropout))
         self.block = nn.Sequential(*layers)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.block(x)
 
 
 class HybridEncoder(nn.Module):
-    """
-    Shared encoder architecture for optical, SAR, and temporal inputs.
-    Returns multi-scale features for skip connections.
-    """
+    """Multi-scale encoder returning bottleneck tensor and skip feature maps."""
 
-    def __init__(
-        self,
-        in_channels: int,
-        features: List[int],
-        dropout: float = 0.1
-    ):
+    def __init__(self, in_channels: int, features: List[int], dropout: float = 0.1):
         super().__init__()
         self.blocks = nn.ModuleList()
         self.pools = nn.ModuleList()
@@ -68,7 +60,7 @@ class HybridEncoder(nn.Module):
 
         self.bottleneck = ConvBlock(features[-1], features[-1] * 2, dropout)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor):
         skips = []
         for block, pool in zip(self.blocks, self.pools):
             x = block(x)
@@ -79,16 +71,9 @@ class HybridEncoder(nn.Module):
 
 
 class HybridDecoder(nn.Module):
-    """
-    Decoder with skip connections and CBAM attention at each level.
-    """
+    """Decoder with skip connections and CBAM attention at every scale."""
 
-    def __init__(
-        self,
-        features: List[int],
-        out_channels: int,
-        dropout: float = 0.1
-    ):
+    def __init__(self, features: List[int], out_channels: int, dropout: float = 0.1):
         super().__init__()
         rev = list(reversed(features))
 
@@ -108,34 +93,19 @@ class HybridDecoder(nn.Module):
             nn.Sigmoid()
         )
 
-    def forward(self, x, skips):
-        for up, conv, attn, skip in zip(
-            self.ups, self.convs, self.attns, reversed(skips)
-        ):
+    def forward(self, x: torch.Tensor, skips: List[torch.Tensor]) -> torch.Tensor:
+        for up, conv, attn, skip in zip(self.ups, self.convs, self.attns, reversed(skips)):
             x = up(x)
             if x.shape != skip.shape:
-                x = F.interpolate(
-                    x, size=skip.shape[2:],
-                    mode="bilinear", align_corners=False
-                )
+                x = F.interpolate(x, size=skip.shape[2:], mode="bilinear", align_corners=False)
             x = torch.cat([skip, x], dim=1)
-            x = conv(x)
-            x = attn(x)
+            x = attn(conv(x))
         return self.output(x)
 
 
 class HybridCloudRemovalModel(nn.Module):
     """
-    Full hybrid cloud removal model.
-
-    Inputs (all optional except cloudy + mask):
-        cloudy   : (B, 3, H, W) — cloudy optical image
-        mask     : (B, 1, H, W) — cloud mask
-        sar      : (B, 2, H, W) — optional SAR (VV, VH)
-        temporal : (B, 3, H, W) — optional previous clear image
-
-    Output:
-        (B, 3, H, W) — reconstructed cloud-free image
+    Hybrid cloud removal model with ASPP + Self-Attention + optional SAR/Temporal Cross-Attention.
     """
 
     def __init__(
@@ -154,19 +124,27 @@ class HybridCloudRemovalModel(nn.Module):
             features = [32, 64, 128, 256]
 
         self.features = features
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
         self.use_sar = sar_channels > 0
         self.use_temporal = temporal_channels > 0
 
-        # Optical encoder (cloudy image + mask)
         self.optical_encoder = HybridEncoder(
-            in_channels=optical_channels + 1,  # +1 for mask
+            in_channels=optical_channels + 1,
             features=features,
             dropout=dropout
         )
 
         bottleneck_ch = features[-1] * 2
 
-        # SAR encoder + cross-attention fusion
+        # Multi-scale context + global spatial attention in optical bottleneck
+        self.aspp = ASPP(bottleneck_ch, bottleneck_ch)
+        self.self_attn = SelfAttentionBottleneck(
+            channels=bottleneck_ch,
+            num_heads=num_heads,
+            dropout=dropout
+        )
+
         if self.use_sar:
             self.sar_encoder = HybridEncoder(
                 in_channels=sar_channels,
@@ -181,7 +159,6 @@ class HybridCloudRemovalModel(nn.Module):
                 dropout=dropout
             )
 
-        # Temporal encoder + difference fusion
         if self.use_temporal:
             self.temporal_encoder = HybridEncoder(
                 in_channels=temporal_channels,
@@ -190,7 +167,6 @@ class HybridCloudRemovalModel(nn.Module):
             )
             self.temporal_fusion = TemporalFusionBlock(bottleneck_ch)
 
-        # Decoder
         self.decoder = HybridDecoder(
             features=features,
             out_channels=optical_channels,
@@ -204,33 +180,29 @@ class HybridCloudRemovalModel(nn.Module):
         sar: Optional[torch.Tensor] = None,
         temporal: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-
-        # Encode optical
         x = torch.cat([cloudy, mask], dim=1)
         bottleneck, skips = self.optical_encoder(x)
 
-        # Fuse SAR if available
+        # Multi-scale + global context (always active, even optical-only)
+        bottleneck = self.aspp(bottleneck)
+        bottleneck = self.self_attn(bottleneck)
+
         if self.use_sar and sar is not None:
             sar_bottleneck, _ = self.sar_encoder(sar)
             bottleneck = self.sar_fusion(bottleneck, sar_bottleneck, mask)
 
-        # Fuse temporal if available
         if self.use_temporal and temporal is not None:
             temp_bottleneck, _ = self.temporal_encoder(temporal)
             bottleneck = self.temporal_fusion(bottleneck, temp_bottleneck)
 
-        # Decode
         output = self.decoder(bottleneck, skips)
-
-        # Composite: preserve clear pixels, fill cloud pixels
-        return cloudy * (1 - mask) + output * mask
+        return cloudy * (1.0 - mask) + output * mask
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
     def get_mode(self) -> str:
-        """Return which modalities are active."""
-        modes = ["optical"]
+        modes = ["optical+ASPP+SelfAttn"]
         if self.use_sar:
             modes.append("SAR")
         if self.use_temporal:

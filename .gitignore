@@ -5,6 +5,7 @@ env/
 
 # Python
 __pycache__/
+.pytest_cache/
 *.py[cod]
 *.pyo
 *.pyd
@@ -27,6 +28,7 @@ models/checkpoints/
 *.pt
 *.pth
 *.onnx
+*.onnx.data
 
 # Environment
 .env
@@ -35,6 +37,7 @@ models/checkpoints/
 # Jupyter
 .ipynb_checkpoints/
 *.ipynb
+!notebooks/colab_training.ipynb
 
 # VS Code
 .vscode/

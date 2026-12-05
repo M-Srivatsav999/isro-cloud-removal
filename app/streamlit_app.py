@@ -1,369 +1,281 @@
 """
-ISRO Cloud Removal — Streamlit Demo Application
+ISRO Cloud Removal — Mission Control Demo Application (Streamlit)
 
 Features:
-- Upload cloudy satellite imagery (PNG, JPG, GeoTIFF)
-- Automatic cloud detection and mask generation
-- AI-based cloud removal and reconstruction
-- Side-by-side visual comparison
-- Quality metrics display
-- Explainability visualizations
-- Download reconstructed output
+- Auto-loads any checkpoint architecture ([32..256] or [64..512], real or synthetic)
+- Honest checkpoint status indicators (warns clearly if a model is untrained)
+- Upload cloudy satellite imagery (PNG, JPG, GeoTIFF) + optional Clear Ground Truth
+- Tiled overlapping Hann-blended inference for arbitrary GeoTIFF scene sizes
+- GeoTIFF CRS/transform preservation & direct GeoTIFF / PNG / JSON downloads
+- Honest metrics: true GT metrics when clear reference exists, reference-free diagnostics otherwise
+- Side-by-side Baseline vs Hybrid comparison, NDVI vegetation map, MC Dropout & GradCAM
 """
 
+import io
+import json
 import os
 import sys
+import tempfile
 import time
-import json
-import numpy as np
-import torch
-import streamlit as st
+from typing import Optional, Tuple, Dict, Any
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
+import numpy as np
+import streamlit as st
+import torch
 from PIL import Image
-import io
-import cv2
-from typing import Optional, Tuple
+from scipy.ndimage import gaussian_filter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# ─────────────────────────────────────────────
-# Page config — must be first Streamlit call
-# ─────────────────────────────────────────────
+from src.models.factory import load_model_from_checkpoint, tiled_cloud_mask, tiled_reconstruct
+from src.utils.geospatial import compute_ndvi, normalize_image, write_geotiff
+
 st.set_page_config(
-    page_title="ISRO Cloud Removal",
+    page_title="ISRO LISS-IV Cloud Removal",
     page_icon="🛰️",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-# ─────────────────────────────────────────────
-# Custom CSS
-# ─────────────────────────────────────────────
 st.markdown("""
 <style>
     .main-header {
-        font-size: 2.5rem;
+        font-size: 2.3rem;
         font-weight: 700;
-        color: #1565C0;
+        color: #0D47A1;
         text-align: center;
-        padding: 1rem 0 0.2rem 0;
+        padding: 0.6rem 0 0.15rem 0;
     }
     .sub-header {
-        font-size: 1.1rem;
-        color: #555;
+        font-size: 1.05rem;
+        color: #455A64;
         text-align: center;
-        margin-bottom: 2rem;
+        margin-bottom: 1.4rem;
     }
     .metric-card {
-        background: #f0f4ff;
+        background: #F4F7FB;
         border-radius: 10px;
-        padding: 1rem;
+        padding: 0.9rem;
         text-align: center;
-        border: 1px solid #c5cae9;
+        border: 1px solid #D0DCF0;
     }
     .metric-value {
-        font-size: 1.8rem;
+        font-size: 1.55rem;
         font-weight: 700;
-        color: #1565C0;
+        color: #0D47A1;
     }
     .metric-label {
-        font-size: 0.85rem;
-        color: #666;
+        font-size: 0.82rem;
+        color: #546E7A;
         margin-top: 0.2rem;
     }
-    .status-box {
-        padding: 0.75rem 1rem;
-        border-radius: 8px;
-        margin: 0.5rem 0;
-    }
-    .status-success {
-        background: #e8f5e9;
-        border-left: 4px solid #43a047;
-        color: #2e7d32;
-    }
-    .status-info {
-        background: #e3f2fd;
-        border-left: 4px solid #1e88e5;
-        color: #1565c0;
-    }
     .section-title {
-        font-size: 1.3rem;
+        font-size: 1.25rem;
         font-weight: 600;
-        color: #333;
+        color: #1A237E;
         border-bottom: 2px solid #1565C0;
-        padding-bottom: 0.3rem;
-        margin: 1.5rem 0 1rem 0;
-    }
-    div[data-testid="stSidebar"] {
-        background: #f8f9ff;
+        padding-bottom: 0.25rem;
+        margin: 1.3rem 0 0.85rem 0;
     }
 </style>
 """, unsafe_allow_html=True)
 
 
-# ─────────────────────────────────────────────
-# Model loading (cached)
-# ─────────────────────────────────────────────
+def _first_existing(candidates) -> Optional[str]:
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
 
 @st.cache_resource(show_spinner="Loading AI models...")
-def load_models():
-    """Load models once and cache for the session."""
-    from src.models.cloud_mask.unet import CloudMaskUNet
-    from src.models.reconstruction.baseline_unet import BaselineReconstructionUNet
-    from src.models.reconstruction.hybrid import HybridCloudRemovalModel
+def load_models() -> Tuple[Dict[str, torch.nn.Module], Dict[str, Dict[str, Any]], str]:
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    specs = {
+        "cloud_mask": ["models/checkpoints/cloud_mask/best_model.pt"],
+        "baseline": [
+            "models/checkpoints/real_baseline/best_model.pt",
+            "models/checkpoints/baseline_recon/best_model.pt",
+        ],
+        "hybrid": [
+            "models/checkpoints/real_hybrid/best_model.pt",
+            "models/checkpoints/hybrid_recon/best_model.pt",
+        ],
+    }
 
-    models = {}
-    device = "cpu"
+    models: Dict[str, torch.nn.Module] = {}
+    infos: Dict[str, Dict[str, Any]] = {}
+    for name, candidates in specs.items():
+        ckpt = _first_existing(candidates)
+        model, info = load_model_from_checkpoint(name, ckpt, device=device, dropout=0.2)
+        models[name] = model
+        infos[name] = info
 
-    # Cloud mask model
-    mask_ckpt = "models/checkpoints/cloud_mask/best_model.pt"
-    mask_model = CloudMaskUNet(features=[64, 128, 256, 512])
-    if os.path.exists(mask_ckpt):
-        ckpt = torch.load(mask_ckpt, map_location=device, weights_only=False)
-        mask_model.load_state_dict(ckpt["model_state"])
-    mask_model.eval()
-    models["cloud_mask"] = mask_model
-
-    # Baseline reconstruction
-    baseline_ckpt = "models/checkpoints/baseline_recon/best_model.pt"
-    baseline = BaselineReconstructionUNet(features=[64, 128, 256, 512])
-    if os.path.exists(baseline_ckpt):
-        ckpt = torch.load(
-            baseline_ckpt, map_location=device, weights_only=False
-        )
-        baseline.load_state_dict(ckpt["model_state"])
-    baseline.eval()
-    models["baseline"] = baseline
-
-    # Hybrid model
-    hybrid_ckpt = "models/checkpoints/hybrid_recon/best_model.pt"
-    hybrid = HybridCloudRemovalModel(
-        features=[64, 128, 256, 512], embed_dim=128, num_heads=4
-    )
-    if os.path.exists(hybrid_ckpt):
-        ckpt = torch.load(
-            hybrid_ckpt, map_location=device, weights_only=False
-        )
-        hybrid.load_state_dict(ckpt["model_state"])
-    hybrid.eval()
-    models["hybrid"] = hybrid
-
-    return models, device
+    return models, infos, device
 
 
-# ─────────────────────────────────────────────
-# Image utilities
-# ─────────────────────────────────────────────
-
-def load_uploaded_image(uploaded_file) -> np.ndarray:
-    """
-    Load uploaded file to (C, H, W) float32 in [0,1].
-    Supports PNG, JPG, TIF.
-    """
-    filename = uploaded_file.name
-    ext = os.path.splitext(filename)[1].lower()
-    file_bytes = uploaded_file.read()
+def load_uploaded_image(uploaded_file) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
+    ext = os.path.splitext(uploaded_file.name)[1].lower()
+    file_bytes = uploaded_file.getvalue()
 
     if ext in [".tif", ".tiff"]:
         import rasterio
-        import tempfile
+
         with tempfile.NamedTemporaryFile(suffix=".tif", delete=False) as tmp:
             tmp.write(file_bytes)
             tmp_path = tmp.name
         try:
             with rasterio.open(tmp_path) as src:
                 array = src.read().astype(np.float32)
+                meta = src.meta.copy()
+                meta["crs"] = src.crs
+                meta["transform"] = src.transform
                 if array.shape[0] > 3:
                     array = array[:3]
                 elif array.shape[0] == 1:
                     array = np.repeat(array, 3, axis=0)
-            for b in range(array.shape[0]):
-                band = array[b]
-                bmin, bmax = band.min(), band.max()
-                if bmax > bmin:
-                    array[b] = (band - bmin) / (bmax - bmin)
         finally:
             os.unlink(tmp_path)
-        return array
-    else:
-        img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
-        img = np.array(img).astype(np.float32) / 255.0
-        return np.transpose(img, (2, 0, 1))
+
+        return normalize_image(array, method="minmax", clip_percentile=1.0, nodata_value=None), meta
+
+    img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+    arr = np.array(img).astype(np.float32) / 255.0
+    return np.transpose(arr, (2, 0, 1)), None
 
 
 def array_to_pil(array: np.ndarray) -> Image.Image:
-    """(C, H, W) float32 -> PIL Image."""
-    arr = np.clip(array, 0, 1)
-    arr = (arr * 255).astype(np.uint8)
-    arr = np.transpose(arr, (1, 2, 0))
-    return Image.fromarray(arr)
+    arr = (np.clip(array, 0.0, 1.0) * 255.0).astype(np.uint8)
+    return Image.fromarray(np.transpose(arr, (1, 2, 0)))
 
 
 def mask_to_pil(mask: np.ndarray) -> Image.Image:
-    """(H, W) binary float32 -> PIL Image."""
-    arr = (np.clip(mask, 0, 1) * 255).astype(np.uint8)
+    arr = (np.clip(mask, 0.0, 1.0) * 255.0).astype(np.uint8)
     return Image.fromarray(arr, mode="L").convert("RGB")
 
 
-def array_to_bytes(array: np.ndarray) -> bytes:
-    """Convert (C, H, W) array to PNG bytes for download."""
-    pil = array_to_pil(array)
+def array_to_png_bytes(array: np.ndarray) -> bytes:
     buf = io.BytesIO()
-    pil.save(buf, format="PNG")
+    array_to_pil(array).save(buf, format="PNG")
     return buf.getvalue()
 
 
-# ─────────────────────────────────────────────
-# Inference pipeline
-# ─────────────────────────────────────────────
+def array_to_geotiff_bytes(array: np.ndarray, geo_meta: Dict[str, Any]) -> bytes:
+    with tempfile.NamedTemporaryFile(suffix=".tif", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        write_geotiff(tmp_path, array, geo_meta)
+        with open(tmp_path, "rb") as f:
+            return f.read()
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
 
 def run_cloud_detection(
     image: np.ndarray,
-    mask_model,
+    mask_model: torch.nn.Module,
+    mask_loaded: bool,
     threshold: float = 0.5,
-    use_spectral_fallback: bool = True
+    use_spectral_blend: bool = True,
+    device: str = "cpu"
 ) -> Tuple[np.ndarray, float]:
-    """
-    Detect clouds. Returns (mask HW, cloud_pct).
-    """
-    image_t = torch.from_numpy(image).unsqueeze(0).float()
+    from src.models.cloud_mask.spectral import SpectralCloudDetector
 
-    with torch.no_grad():
-        mask_prob = mask_model(image_t)
+    if mask_loaded:
+        prob = tiled_cloud_mask(mask_model, image, patch_size=256, overlap=32, device=device)
+        if use_spectral_blend:
+            spec = SpectralCloudDetector().detect(image)
+            prob = np.clip(0.7 * prob + 0.3 * spec, 0.0, 1.0)
+        mask = (prob > threshold).astype(np.float32)
+    else:
+        mask = SpectralCloudDetector().detect(image)
 
-    mask = (mask_prob.squeeze().numpy() > threshold).astype(np.float32)
-
-    # Optionally blend with spectral detection
-    if use_spectral_fallback:
-        from src.models.cloud_mask.spectral import SpectralCloudDetector
-        spectral = SpectralCloudDetector()
-        spec_mask = spectral.detect(image)
-        mask = np.clip(mask * 0.7 + spec_mask * 0.3, 0, 1)
-        mask = (mask > 0.5).astype(np.float32)
-
-    cloud_pct = float(mask.mean() * 100)
-    return mask, cloud_pct
+    return mask, float((mask > 0.5).mean() * 100.0)
 
 
-def run_reconstruction(
-    image: np.ndarray,
-    mask: np.ndarray,
-    recon_model,
-    model_type: str
-) -> np.ndarray:
-    """Run reconstruction. Returns (C, H, W) float32."""
-    image_t = torch.from_numpy(image).unsqueeze(0).float()
-    mask_t  = torch.from_numpy(mask).unsqueeze(0).unsqueeze(0).float()
-
-    with torch.no_grad():
-        if model_type == "hybrid":
-            pred = recon_model(image_t, mask_t, sar=None, temporal=None)
-        else:
-            pred = recon_model(image_t, mask_t)
-
-    return pred.squeeze(0).numpy()
-
-
-def compute_display_metrics(
-    pred: np.ndarray,
-    original: np.ndarray,
-    mask: np.ndarray
-) -> dict:
-    """Compute metrics for display."""
+def compute_gt_metrics(pred: np.ndarray, clear_gt: np.ndarray, mask: np.ndarray) -> Dict[str, float]:
     from src.evaluation.metrics import (
         compute_psnr, compute_ssim, compute_sam,
-        compute_rmse, compute_mae, compute_masked_metrics
+        compute_rmse, compute_mae, compute_masked_metrics, compute_ndvi_error
     )
-    results = {
-        "PSNR":  round(compute_psnr(pred, original), 2),
-        "SSIM":  round(compute_ssim(pred, original), 4),
-        "SAM":   round(compute_sam(pred, original), 2),
-        "RMSE":  round(compute_rmse(pred, original), 4),
-        "MAE":   round(compute_mae(pred, original), 4),
+
+    masked = compute_masked_metrics(pred, clear_gt, mask[np.newaxis])
+    return {
+        "PSNR (dB)": round(compute_psnr(pred, clear_gt), 2),
+        "SSIM": round(compute_ssim(pred, clear_gt), 4),
+        "SAM (°)": round(compute_sam(pred, clear_gt), 2),
+        "RMSE": round(compute_rmse(pred, clear_gt), 4),
+        "MAE": round(compute_mae(pred, clear_gt), 4),
+        "NDVI MAE": round(compute_ndvi_error(pred, clear_gt, mask), 4),
+        "Cloud PSNR (dB)": round(masked["psnr"], 2),
     }
-    masked = compute_masked_metrics(pred, original, mask[np.newaxis])
-    results["Cloud PSNR"] = round(masked["psnr"], 2)
-    results["Cloud RMSE"] = round(masked["rmse"], 4)
-    return results
 
 
-def generate_comparison_figure(
-    original: np.ndarray,
-    mask: np.ndarray,
-    pred: np.ndarray
-) -> plt.Figure:
-    """Generate side-by-side comparison figure."""
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-
-    titles = ["Cloudy Input", "Cloud Mask", "Reconstructed Output"]
-    images = [
-        np.transpose(np.clip(original, 0, 1), (1, 2, 0)),
-        mask,
-        np.transpose(np.clip(pred, 0, 1), (1, 2, 0))
-    ]
-    cmaps = [None, "gray", None]
-
-    for ax, img, title, cmap in zip(axes, images, titles, cmaps):
-        ax.imshow(img, cmap=cmap, vmin=0, vmax=1)
-        ax.set_title(title, fontsize=13, fontweight="bold", pad=10)
-        ax.axis("off")
-
-    plt.suptitle(
-        "Cloud Removal Results",
-        fontsize=15, fontweight="bold", y=1.02
-    )
-    plt.tight_layout()
-    return fig
+def compute_reference_free_diagnostics(
+    cloudy: np.ndarray,
+    pred: np.ndarray,
+    mask: np.ndarray
+) -> Dict[str, float]:
+    clear_px = mask <= 0.5
+    cloud_px = mask > 0.5
+    clear_preserve_mae = float(np.abs(pred[:, clear_px] - cloudy[:, clear_px]).mean()) if clear_px.any() else 0.0
+    cloud_delta = float(np.abs(pred[:, cloud_px] - cloudy[:, cloud_px]).mean()) if cloud_px.any() else 0.0
+    return {
+        "Cloud Cover (%)": round(float(cloud_px.mean() * 100.0), 2),
+        "Clear Pixel Drift (MAE)": round(clear_preserve_mae, 6),
+        "Cloud Region Change": round(cloud_delta, 4),
+        "Reconstructed Mean": round(float(pred.mean()), 4),
+    }
 
 
 def generate_uncertainty_figure(
     original: np.ndarray,
     mask: np.ndarray,
     pred: np.ndarray,
-    recon_model,
-    n_passes: int = 8
+    recon_model: torch.nn.Module,
+    n_passes: int,
+    device: str
 ) -> Tuple[plt.Figure, dict]:
-    """Generate MC Dropout uncertainty figure."""
     from src.explainability.uncertainty import MCDropoutUncertainty
 
-    mc = MCDropoutUncertainty(recon_model, n_passes=n_passes, device="cpu")
-    image_t = torch.from_numpy(original).unsqueeze(0).float()
-    mask_t  = torch.from_numpy(mask).unsqueeze(0).unsqueeze(0).float()
-    mean_pred, uncertainty, _ = mc.predict(image_t, mask_t)
+    # Run MC Dropout on central 256x256 crop if image is larger for interactive speed
+    _, h, w = original.shape
+    if h != 256 or w != 256:
+        r0 = max(0, (h - 256) // 2)
+        c0 = max(0, (w - 256) // 2)
+        crop_img = original[:, r0:r0 + 256, c0:c0 + 256]
+        crop_msk = mask[r0:r0 + 256, c0:c0 + 256]
+        if crop_img.shape[1] < 256 or crop_img.shape[2] < 256:
+            pad_h = max(0, 256 - crop_img.shape[1])
+            pad_w = max(0, 256 - crop_img.shape[2])
+            crop_img = np.pad(crop_img, ((0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
+            crop_msk = np.pad(crop_msk, ((0, pad_h), (0, pad_w)), mode="reflect")
+    else:
+        crop_img, crop_msk = original, mask
 
-    confidence = mc.compute_confidence_score(uncertainty, mask)
+    mc = MCDropoutUncertainty(recon_model, n_passes=n_passes, device=device)
+    img_t = torch.from_numpy(crop_img).unsqueeze(0).float()
+    msk_t = torch.from_numpy(crop_msk).unsqueeze(0).unsqueeze(0).float()
+    mean_pred, uncertainty, _ = mc.predict(img_t, msk_t)
+    confidence = mc.compute_confidence_score(uncertainty, crop_msk)
 
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-
-    axes[0].imshow(
-        np.transpose(np.clip(pred, 0, 1), (1, 2, 0)),
-        vmin=0, vmax=1
-    )
-    axes[0].set_title("Reconstruction", fontweight="bold")
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
+    axes[0].imshow(np.transpose(np.clip(crop_img, 0, 1), (1, 2, 0)))
+    axes[0].set_title("Input Region", fontweight="bold")
     axes[0].axis("off")
 
     im = axes[1].imshow(uncertainty, cmap="plasma")
-    axes[1].set_title("Uncertainty Map", fontweight="bold")
+    axes[1].set_title("MC Dropout Uncertainty (Std)", fontweight="bold")
     axes[1].axis("off")
     plt.colorbar(im, ax=axes[1], fraction=0.046)
 
-    axes[2].imshow(
-        np.transpose(np.clip(mean_pred, 0, 1), (1, 2, 0)),
-        vmin=0, vmax=1
-    )
-    axes[2].set_title(
-        f"MC Mean Prediction\n(n={n_passes} passes)",
-        fontweight="bold"
-    )
+    axes[2].imshow(np.transpose(np.clip(mean_pred, 0, 1), (1, 2, 0)))
+    axes[2].set_title(f"MC Mean ({n_passes} passes)", fontweight="bold")
     axes[2].axis("off")
-
-    plt.suptitle(
-        "MC Dropout Uncertainty Estimation",
-        fontsize=13, fontweight="bold"
-    )
     plt.tight_layout()
     return fig, confidence
 
@@ -372,33 +284,43 @@ def generate_gradcam_figure(
     original: np.ndarray,
     mask: np.ndarray,
     pred: np.ndarray,
-    recon_model
+    recon_model: torch.nn.Module,
+    device: str
 ) -> plt.Figure:
-    """Generate GradCAM figure."""
     from src.explainability.gradcam import GradCAM, get_target_layer
 
-    target_layer = get_target_layer(recon_model)
-    gradcam = GradCAM(recon_model, target_layer, device="cpu")
+    _, h, w = original.shape
+    if h != 256 or w != 256:
+        r0 = max(0, (h - 256) // 2)
+        c0 = max(0, (w - 256) // 2)
+        crop_img = original[:, r0:r0 + 256, c0:c0 + 256]
+        crop_msk = mask[r0:r0 + 256, c0:c0 + 256]
+        crop_pred = pred[:, r0:r0 + 256, c0:c0 + 256]
+        if crop_img.shape[1] < 256 or crop_img.shape[2] < 256:
+            pad_h = max(0, 256 - crop_img.shape[1])
+            pad_w = max(0, 256 - crop_img.shape[2])
+            crop_img = np.pad(crop_img, ((0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
+            crop_msk = np.pad(crop_msk, ((0, pad_h), (0, pad_w)), mode="reflect")
+            crop_pred = np.pad(crop_pred, ((0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
+    else:
+        crop_img, crop_msk, crop_pred = original, mask, pred
 
-    image_t = torch.from_numpy(original).unsqueeze(0).float()
-    mask_t  = torch.from_numpy(mask).unsqueeze(0).unsqueeze(0).float()
-    cam = gradcam.compute(image_t, mask_t, target_mask=mask_t)
+    target_layer = get_target_layer(recon_model)
+    gradcam = GradCAM(recon_model, target_layer, device=device)
+    img_t = torch.from_numpy(crop_img).unsqueeze(0).float()
+    msk_t = torch.from_numpy(crop_msk).unsqueeze(0).unsqueeze(0).float()
+    cam = gradcam.compute(img_t, msk_t, target_mask=msk_t)
     gradcam.remove_hooks()
 
-    original_rgb = np.transpose(np.clip(original, 0, 1), (1, 2, 0))
-    pred_rgb     = np.transpose(np.clip(pred, 0, 1), (1, 2, 0))
-    cam_colored  = plt.cm.jet(cam)[..., :3]
-    overlay      = np.clip(0.5 * original_rgb + 0.5 * cam_colored, 0, 1)
+    orig_rgb = np.transpose(np.clip(crop_img, 0, 1), (1, 2, 0))
+    pred_rgb = np.transpose(np.clip(crop_pred, 0, 1), (1, 2, 0))
+    overlay = np.clip(0.5 * orig_rgb + 0.5 * plt.cm.jet(cam)[..., :3], 0, 1)
 
-    fig, axes = plt.subplots(1, 4, figsize=(18, 5))
-    data = [
-        (original_rgb, "Cloudy Input",    None),
-        (cam,          "GradCAM",         "jet"),
-        (overlay,      "GradCAM Overlay", None),
-        (pred_rgb,     "Reconstructed",   None),
-    ]
-
-    for ax, (img, title, cmap) in zip(axes, data):
+    fig, axes = plt.subplots(1, 4, figsize=(18, 4.5))
+    for ax, (img, title, cmap) in zip(
+        axes,
+        [(orig_rgb, "Cloudy Input", None), (cam, "GradCAM", "jet"), (overlay, "Overlay", None), (pred_rgb, "Reconstructed", None)],
+    ):
         if cmap:
             im = ax.imshow(img, cmap=cmap, vmin=0, vmax=1)
             plt.colorbar(im, ax=ax, fraction=0.046)
@@ -406,376 +328,264 @@ def generate_gradcam_figure(
             ax.imshow(np.clip(img, 0, 1))
         ax.set_title(title, fontweight="bold")
         ax.axis("off")
-
-    plt.suptitle(
-        "GradCAM — Gradient Activation Maps",
-        fontsize=13, fontweight="bold"
-    )
     plt.tight_layout()
     return fig
 
 
-# ─────────────────────────────────────────────
-# Sidebar
-# ─────────────────────────────────────────────
-
-def render_sidebar():
+def render_sidebar(infos: Dict[str, Dict[str, Any]]):
     with st.sidebar:
-        st.image(
-            "https://upload.wikimedia.org/wikipedia/commons/b/bd/Indian_Space_Research_Organisation_Logo.svg",
-            width=80
-        )
-        st.markdown("### 🛰️ ISRO Cloud Removal")
-        st.markdown("*Generative AI for LISS-IV Imagery*")
+        st.markdown("### 🛰️ ISRO LISS-IV Cloud Removal")
+        st.caption("Resourcesat-2/2A · 5.8 m · Green / Red / NIR")
         st.divider()
 
         st.markdown("#### ⚙️ Model Settings")
-        model_type = st.selectbox(
-            "Reconstruction Model",
-            ["baseline", "hybrid"],
-            help="baseline: U-Net | hybrid: U-Net + Cross-Attention"
+        model_choice = st.selectbox(
+            "Reconstruction Mode",
+            ["baseline", "hybrid", "Compare Baseline vs Hybrid"],
+            help="Compare both architectures side-by-side or run one model",
         )
-
-        threshold = st.slider(
-            "Cloud Detection Threshold",
-            min_value=0.1, max_value=0.9,
-            value=0.5, step=0.05,
-            help="Lower = detect more clouds"
-        )
-
-        use_spectral = st.checkbox(
-            "Blend Spectral Detection",
-            value=True,
-            help="Combine learned + spectral thresholding"
-        )
+        threshold = st.slider("Cloud Detection Threshold", 0.1, 0.9, 0.5, 0.05)
+        use_spectral = st.checkbox("Blend Spectral Detector (70/30)", value=True)
 
         st.divider()
-        st.markdown("#### 🔬 Explainability")
-        show_uncertainty = st.checkbox("Show Uncertainty Map", value=True)
-        show_gradcam     = st.checkbox("Show GradCAM", value=True)
-        mc_passes        = st.slider(
-            "MC Dropout Passes", 5, 20, 8,
-            help="More passes = better uncertainty estimate"
-        )
+        st.markdown("#### 🔬 Analysis & Explainability")
+        show_ndvi = st.checkbox("Show NDVI Vegetation Map", value=True)
+        show_uncertainty = st.checkbox("Show MC Dropout Uncertainty", value=True)
+        show_gradcam = st.checkbox("Show GradCAM", value=False)
+        mc_passes = st.slider("MC Dropout Passes", 4, 20, 8)
 
         st.divider()
-        st.markdown("#### 📊 About")
-        st.markdown("""
-        **Pipeline:**
-        1. Cloud Detection (U-Net)
-        2. Spectral Thresholding
-        3. AI Reconstruction
-        4. Spectral Refinement
+        st.markdown("#### 📦 Checkpoint Status")
+        for key, label in [("cloud_mask", "Cloud Mask"), ("baseline", "Baseline U-Net"), ("hybrid", "Hybrid Model")]:
+            inf = infos[key]
+            if inf["loaded"]:
+                st.success(f"{label}: loaded (epoch {inf['epoch']}, {inf['features']})")
+            else:
+                st.warning(f"{label}: no checkpoint (untrained / fallback)")
 
-        **Metrics:** PSNR · SSIM · SAM · RMSE · MAE
+    return model_choice, threshold, use_spectral, show_ndvi, show_uncertainty, show_gradcam, mc_passes
 
-        **Models:** Baseline U-Net · Hybrid (Cross-Attention)
-        """)
-
-    return model_type, threshold, use_spectral, show_uncertainty, show_gradcam, mc_passes
-
-
-# ─────────────────────────────────────────────
-# Main app
-# ─────────────────────────────────────────────
 
 def main():
-    # Header
+    st.markdown('<div class="main-header">🛰️ ISRO LISS-IV Cloud Removal System</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="main-header">🛰️ ISRO Cloud Removal System</div>',
-        unsafe_allow_html=True
-    )
-    st.markdown(
-        '<div class="sub-header">Generative AI-Based Cloud Removal '
-        'and Reconstruction for LISS-IV Satellite Imagery</div>',
-        unsafe_allow_html=True
+        '<div class="sub-header">Deep Learning Cloud Detection, Multi-Scale Reconstruction & Geospatial Metadata Preservation</div>',
+        unsafe_allow_html=True,
     )
 
-    # Sidebar settings
-    model_type, threshold, use_spectral, \
-        show_uncertainty, show_gradcam, mc_passes = render_sidebar()
+    models, infos, device = load_models()
+    (
+        model_choice, threshold, use_spectral,
+        show_ndvi, show_uncertainty, show_gradcam, mc_passes
+    ) = render_sidebar(infos)
 
-    # Load models
-    with st.spinner("Loading models..."):
-        models, device = load_models()
-
-    st.markdown(
-        '<div class="status-box status-success">'
-        '✅ Models loaded — Cloud Mask U-Net + Reconstruction Model ready'
-        '</div>',
-        unsafe_allow_html=True
-    )
-
-    st.divider()
-
-    # ── Upload section ──
-    st.markdown(
-        '<div class="section-title">📁 Upload Satellite Image</div>',
-        unsafe_allow_html=True
-    )
-
-    col_upload, col_info = st.columns([2, 1])
-
-    with col_upload:
+    st.markdown('<div class="section-title">📁 Upload Imagery (or Run Synthetic Benchmark)</div>', unsafe_allow_html=True)
+    col_u1, col_u2 = st.columns(2)
+    with col_u1:
         uploaded_file = st.file_uploader(
-            "Upload a cloudy satellite image",
+            "Cloudy Satellite Image (PNG, JPG, GeoTIFF)",
             type=["png", "jpg", "jpeg", "tif", "tiff"],
-            help="Supports PNG, JPG, and GeoTIFF formats"
+        )
+    with col_u2:
+        reference_file = st.file_uploader(
+            "Optional Clear Ground Truth (for true PSNR/SSIM/SAM/NDVI metrics)",
+            type=["png", "jpg", "jpeg", "tif", "tiff"],
         )
 
-    with col_info:
-        st.markdown("""
-        **Supported formats:**
-        - PNG / JPG (any RGB image)
-        - GeoTIFF (LISS-IV, Sentinel-2)
-
-        **Recommended:**
-        - 3-band multispectral
-        - Minimum 128×128 pixels
-        - Normalized or raw DN values
-        """)
-
-    # ── Demo mode if no upload ──
     if uploaded_file is None:
-        st.markdown(
-            '<div class="status-box status-info">'
-            '💡 No image uploaded — generating synthetic demo...</div>',
-            unsafe_allow_html=True
-        )
-        if st.button("🎲 Run Demo with Synthetic Image", type="primary"):
-            _run_demo(models, model_type, threshold, use_spectral,
-                      show_uncertainty, show_gradcam, mc_passes)
+        if st.button("🎲 Run Synthetic LISS-IV Benchmark Demo", type="primary"):
+            from src.data.synthetic_clouds import CloudSimulator
+
+            rng = np.random.RandomState(42)
+            H, W = 256, 256
+            clear_gt = np.zeros((3, H, W), dtype=np.float32)
+            for b in range(3):
+                clear_gt[b] = gaussian_filter(rng.rand(H, W).astype(np.float32), sigma=16.0) * 0.35 + 0.15
+            clear_gt[0, 50:150, 50:150] = 0.12
+            clear_gt[1, 50:150, 50:150] = 0.06
+            clear_gt[2, 50:150, 50:150] = 0.65
+            for b in range(3):
+                clear_gt[b] = gaussian_filter(clear_gt[b], sigma=2.0)
+            clear_gt = np.clip(clear_gt, 0.0, 1.0)
+
+            cloudy, _, _ = CloudSimulator(seed=7).generate_sample(clear_gt, cloud_fraction=0.38)
+            _run_pipeline(
+                cloudy, clear_gt, None, models, infos, device,
+                model_choice, threshold, use_spectral,
+                show_ndvi, show_uncertainty, show_gradcam, mc_passes,
+            )
+        else:
+            st.info("Upload a cloudy image above or click **Run Synthetic LISS-IV Benchmark Demo**.")
         return
 
-    # ── Process uploaded image ──
-    with st.spinner("Loading image..."):
-        try:
-            image = load_uploaded_image(uploaded_file)
-            st.success(
-                f"Image loaded: {image.shape[1]}×{image.shape[2]} px, "
-                f"{image.shape[0]} bands"
-            )
-        except Exception as e:
-            st.error(f"Failed to load image: {e}")
-            return
+    cloudy, geo_meta = load_uploaded_image(uploaded_file)
+    clear_gt = None
+    if reference_file is not None:
+        ref_arr, _ = load_uploaded_image(reference_file)
+        if ref_arr.shape == cloudy.shape:
+            clear_gt = ref_arr
+        else:
+            st.warning(f"Ground truth shape {ref_arr.shape} != cloudy shape {cloudy.shape}; skipping GT metrics.")
+
+    if geo_meta is not None:
+        st.info(f"GeoTIFF loaded: {cloudy.shape[1]}×{cloudy.shape[2]} px | CRS: {geo_meta.get('crs')}")
+    else:
+        st.success(f"Image loaded: {cloudy.shape[1]}×{cloudy.shape[2]} px, {cloudy.shape[0]} bands")
 
     _run_pipeline(
-        image, models, model_type, threshold, use_spectral,
-        show_uncertainty, show_gradcam, mc_passes
-    )
-
-
-def _run_demo(
-    models, model_type, threshold,
-    use_spectral, show_uncertainty, show_gradcam, mc_passes
-):
-    """Run pipeline on a synthetic demo image."""
-    from src.data.synthetic_clouds import CloudSimulator
-    from scipy.ndimage import gaussian_filter
-
-    # Generate synthetic clear image
-    np.random.seed(42)
-    H, W = 256, 256
-    image = np.zeros((3, H, W), dtype=np.float32)
-    image[0] = np.random.uniform(0.2, 0.5, (H, W))
-    image[1] = np.random.uniform(0.15, 0.4, (H, W))
-    image[2] = np.random.uniform(0.1, 0.3, (H, W))
-
-    # Vegetation patch
-    image[0, 50:150, 50:150] = 0.1
-    image[1, 50:150, 50:150] = 0.05
-    image[2, 50:150, 50:150] = 0.6
-
-    for b in range(3):
-        image[b] = gaussian_filter(image[b], sigma=3)
-    image = np.clip(image, 0, 1)
-
-    # Apply synthetic clouds
-    sim = CloudSimulator(seed=7)
-    cloudy, _, _ = sim.generate_sample(image, cloud_fraction=0.4)
-
-    _run_pipeline(
-        cloudy, models, model_type, threshold, use_spectral,
-        show_uncertainty, show_gradcam, mc_passes
+        cloudy, clear_gt, geo_meta, models, infos, device,
+        model_choice, threshold, use_spectral,
+        show_ndvi, show_uncertainty, show_gradcam, mc_passes,
     )
 
 
 def _run_pipeline(
-    image, models, model_type, threshold,
-    use_spectral, show_uncertainty, show_gradcam, mc_passes
+    cloudy: np.ndarray,
+    clear_gt: Optional[np.ndarray],
+    geo_meta: Optional[Dict[str, Any]],
+    models: Dict[str, torch.nn.Module],
+    infos: Dict[str, Dict[str, Any]],
+    device: str,
+    model_choice: str,
+    threshold: float,
+    use_spectral: bool,
+    show_ndvi: bool,
+    show_uncertainty: bool,
+    show_gradcam: bool,
+    mc_passes: int,
 ):
-    """Full processing pipeline."""
-
-    # ── Step 1: Cloud Detection ──
-    st.markdown(
-        '<div class="section-title">🔍 Step 1 — Cloud Detection</div>',
-        unsafe_allow_html=True
+    st.markdown('<div class="section-title">🔍 Step 1 — Cloud Detection</div>', unsafe_allow_html=True)
+    t0 = time.time()
+    mask, cloud_pct = run_cloud_detection(
+        cloudy, models["cloud_mask"], infos["cloud_mask"]["loaded"],
+        threshold=threshold, use_spectral_blend=use_spectral, device=device,
     )
+    detect_ms = (time.time() - t0) * 1000.0
 
-    with st.spinner("Detecting clouds..."):
-        t0 = time.time()
-        mask, cloud_pct = run_cloud_detection(
-            image, models["cloud_mask"],
-            threshold, use_spectral
-        )
-        detect_time = (time.time() - t0) * 1000
-
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.image(array_to_pil(image), caption="Cloudy Input", use_container_width=True)
-    with col2:
-        st.image(mask_to_pil(mask), caption="Cloud Mask", use_container_width=True)
-    with col3:
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.image(array_to_pil(cloudy), caption="Cloudy Input", use_container_width=True)
+    with c2:
+        st.image(mask_to_pil(mask), caption="Detected Cloud Mask", use_container_width=True)
+    with c3:
         st.markdown(f"""
-        <div class="metric-card">
-            <div class="metric-value">{cloud_pct:.1f}%</div>
-            <div class="metric-label">Cloud Coverage</div>
-        </div>
+        <div class="metric-card"><div class="metric-value">{cloud_pct:.1f}%</div><div class="metric-label">Cloud Coverage</div></div>
         <br>
-        <div class="metric-card">
-            <div class="metric-value">{detect_time:.0f}ms</div>
-            <div class="metric-label">Detection Time</div>
-        </div>
+        <div class="metric-card"><div class="metric-value">{detect_ms:.0f} ms</div><div class="metric-label">Detection Time</div></div>
         """, unsafe_allow_html=True)
 
-    # ── Step 2: Reconstruction ──
-    st.markdown(
-        '<div class="section-title">🔧 Step 2 — Cloud Removal & Reconstruction</div>',
-        unsafe_allow_html=True
-    )
+    st.markdown('<div class="section-title">🔧 Step 2 — Cloud Removal & Reconstruction</div>', unsafe_allow_html=True)
+    run_types = ["baseline", "hybrid"] if model_choice == "Compare Baseline vs Hybrid" else [model_choice]
+    preds: Dict[str, np.ndarray] = {}
 
-    recon_model = models.get(model_type, models["baseline"])
-
-    with st.spinner(f"Reconstructing with {model_type} model..."):
+    for mtype in run_types:
+        if not infos[mtype]["loaded"]:
+            st.warning(f"`{mtype}` has no trained checkpoint loaded locally; showing random/untrained weights output.")
         t0 = time.time()
-        pred = run_reconstruction(image, mask, recon_model, model_type)
-        recon_time = (time.time() - t0) * 1000
+        preds[mtype] = tiled_reconstruct(models[mtype], cloudy, mask, patch_size=256, overlap=32, device=device)
+        st.caption(f"{mtype} completed in {(time.time() - t0) * 1000:.0f} ms")
 
-    # Comparison figure
-    fig = generate_comparison_figure(image, mask, pred)
-    st.pyplot(fig, use_container_width=True)
-    plt.close(fig)
+    cols = st.columns(len(run_types) + (2 if clear_gt is not None else 1))
+    cols[0].image(array_to_pil(cloudy), caption="Cloudy Input", use_container_width=True)
+    for idx, mtype in enumerate(run_types, start=1):
+        cols[idx].image(array_to_pil(preds[mtype]), caption=f"Reconstructed ({mtype})", use_container_width=True)
+    if clear_gt is not None:
+        cols[-1].image(array_to_pil(clear_gt), caption="Clear Ground Truth", use_container_width=True)
 
-    st.success(
-        f"✅ Reconstruction complete in {recon_time:.0f}ms "
-        f"using {model_type} model"
-    )
+    primary_type = run_types[-1]
+    primary_pred = preds[primary_type]
 
-    # ── Step 3: Metrics ──
-    st.markdown(
-        '<div class="section-title">📊 Step 3 — Quality Metrics</div>',
-        unsafe_allow_html=True
-    )
+    # Metrics
+    st.markdown('<div class="section-title">📊 Step 3 — Evaluation & Diagnostics</div>', unsafe_allow_html=True)
+    metrics_export: Dict[str, Any] = {}
+    if clear_gt is not None:
+        for mtype in run_types:
+            m_dict = compute_gt_metrics(preds[mtype], clear_gt, mask)
+            metrics_export[mtype] = m_dict
+            st.markdown(f"**Ground-Truth Metrics — `{mtype}`**")
+            m_cols = st.columns(len(m_dict))
+            for col, (k, v) in zip(m_cols, m_dict.items()):
+                col.markdown(
+                    f'<div class="metric-card"><div class="metric-value">{v}</div><div class="metric-label">{k}</div></div>',
+                    unsafe_allow_html=True,
+                )
+    else:
+        diag = compute_reference_free_diagnostics(cloudy, primary_pred, mask)
+        metrics_export[primary_type] = diag
+        d_cols = st.columns(len(diag))
+        for col, (k, v) in zip(d_cols, diag.items()):
+            col.markdown(
+                f'<div class="metric-card"><div class="metric-value">{v}</div><div class="metric-label">{k}</div></div>',
+                unsafe_allow_html=True,
+            )
+        st.caption("No clear ground truth provided — showing honest reference-free diagnostics (upload a clear reference above for PSNR/SSIM/SAM).")
 
-    with st.spinner("Computing metrics..."):
-        metrics = compute_display_metrics(pred, image, mask)
+    if show_ndvi:
+        st.markdown('<div class="section-title">🌿 Step 4 — Spectral NDVI Vegetation Check</div>', unsafe_allow_html=True)
+        fig_ndvi, ax = plt.subplots(1, 2, figsize=(12, 4))
+        im0 = ax[0].imshow(compute_ndvi(cloudy), cmap="RdYlGn", vmin=-1, vmax=1)
+        ax[0].set_title("Cloudy Input NDVI", fontweight="bold")
+        ax[0].axis("off")
+        plt.colorbar(im0, ax=ax[0], fraction=0.046)
 
-    cols = st.columns(len(metrics))
-    colors = {
-        "PSNR": "🟦", "SSIM": "🟩", "SAM": "🟧",
-        "RMSE": "🟥", "MAE": "🟪",
-        "Cloud PSNR": "🔵", "Cloud RMSE": "🔴"
-    }
+        im1 = ax[1].imshow(compute_ndvi(primary_pred), cmap="RdYlGn", vmin=-1, vmax=1)
+        ax[1].set_title(f"Reconstructed NDVI ({primary_type})", fontweight="bold")
+        ax[1].axis("off")
+        plt.colorbar(im1, ax=ax[1], fraction=0.046)
+        plt.tight_layout()
+        st.pyplot(fig_ndvi, use_container_width=True)
+        plt.close(fig_ndvi)
 
-    for col, (name, val) in zip(cols, metrics.items()):
-        with col:
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-value">{val}</div>
-                <div class="metric-label">{colors.get(name,'')} {name}</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-    st.caption(
-        "ℹ️ Metrics computed against cloudy input as reference. "
-        "Full metrics require paired clear ground truth."
-    )
-
-    # ── Step 4: Explainability ──
     if show_uncertainty or show_gradcam:
-        st.markdown(
-            '<div class="section-title">🔬 Step 4 — Explainability</div>',
-            unsafe_allow_html=True
-        )
-
-    if show_uncertainty:
-        with st.spinner(f"Computing uncertainty ({mc_passes} MC passes)..."):
+        st.markdown('<div class="section-title">🔬 Step 5 — Explainability</div>', unsafe_allow_html=True)
+        if show_uncertainty:
             try:
-                fig_unc, confidence = generate_uncertainty_figure(
-                    image, mask, pred, recon_model, mc_passes
-                )
-                st.pyplot(fig_unc, use_container_width=True)
-                plt.close(fig_unc)
-
-                c1, c2, c3 = st.columns(3)
-                c1.metric(
-                    "Confidence Score",
-                    f"{confidence['confidence_score']:.3f}"
-                )
-                c2.metric(
-                    "Cloud Region Uncertainty",
-                    f"{confidence['cloud_region_uncertainty']:.4f}"
-                )
-                c3.metric(
-                    "Overall Uncertainty",
-                    f"{confidence['overall_uncertainty']:.4f}"
-                )
+                fig_u, conf = generate_uncertainty_figure(cloudy, mask, primary_pred, models[primary_type], mc_passes, device)
+                st.pyplot(fig_u, use_container_width=True)
+                plt.close(fig_u)
+                u1, u2, u3 = st.columns(3)
+                u1.metric("Confidence Score", f"{conf['confidence_score']:.3f}")
+                u2.metric("Cloud Region Uncertainty", f"{conf['cloud_region_uncertainty']:.4f}")
+                u3.metric("Clear Region Uncertainty", f"{conf['clear_region_uncertainty']:.4f}")
             except Exception as e:
-                st.warning(f"Uncertainty estimation skipped: {e}")
+                st.warning(f"Uncertainty skipped: {e}")
 
-    if show_gradcam:
-        with st.spinner("Generating GradCAM..."):
+        if show_gradcam:
             try:
-                fig_cam = generate_gradcam_figure(
-                    image, mask, pred, recon_model
-                )
-                st.pyplot(fig_cam, use_container_width=True)
-                plt.close(fig_cam)
+                fig_g = generate_gradcam_figure(cloudy, mask, primary_pred, models[primary_type], device)
+                st.pyplot(fig_g, use_container_width=True)
+                plt.close(fig_g)
             except Exception as e:
                 st.warning(f"GradCAM skipped: {e}")
 
-    # ── Step 5: Download ──
-    st.markdown(
-        '<div class="section-title">💾 Step 5 — Download Results</div>',
-        unsafe_allow_html=True
+    st.markdown('<div class="section-title">💾 Step 6 — Download Outputs</div>', unsafe_allow_html=True)
+    dl_cols = st.columns(4 if geo_meta is not None else 3)
+    dl_cols[0].download_button(
+        "⬇️ Reconstructed PNG",
+        data=array_to_png_bytes(primary_pred),
+        file_name=f"cloud_removed_{primary_type}.png",
+        mime="image/png",
+        type="primary",
     )
-
-    col_dl1, col_dl2, col_dl3 = st.columns(3)
-
-    with col_dl1:
-        st.download_button(
-            label="⬇️ Download Reconstructed Image",
-            data=array_to_bytes(pred),
-            file_name="cloud_removed.png",
-            mime="image/png",
-            type="primary"
-        )
-
-    with col_dl2:
-        st.download_button(
-            label="⬇️ Download Cloud Mask",
-            data=array_to_bytes(
-                np.stack([mask, mask, mask], axis=0)
-            ),
-            file_name="cloud_mask.png",
-            mime="image/png"
-        )
-
-    with col_dl3:
-        metrics_json = json.dumps(metrics, indent=2)
-        st.download_button(
-            label="⬇️ Download Metrics JSON",
-            data=metrics_json,
-            file_name="metrics.json",
-            mime="application/json"
-        )
-
-    st.divider()
-    st.markdown(
-        "**ISRO Hackathon 2024** | "
-        "Generative AI-Based Cloud Removal for LISS-IV Satellite Imagery",
-        help="Built with PyTorch, FastAPI, and Streamlit"
+    dl_cols[1].download_button(
+        "⬇️ Cloud Mask PNG",
+        data=array_to_png_bytes(np.stack([mask, mask, mask], axis=0)),
+        file_name="cloud_mask.png",
+        mime="image/png",
     )
+    dl_cols[2].download_button(
+        "⬇️ Diagnostics JSON",
+        data=json.dumps(metrics_export, indent=2),
+        file_name="metrics.json",
+        mime="application/json",
+    )
+    if geo_meta is not None:
+        dl_cols[3].download_button(
+            "⬇️ Georeferenced GeoTIFF",
+            data=array_to_geotiff_bytes(primary_pred, geo_meta),
+            file_name=f"cloud_removed_{primary_type}.tif",
+            mime="image/tiff",
+        )
 
 
 if __name__ == "__main__":

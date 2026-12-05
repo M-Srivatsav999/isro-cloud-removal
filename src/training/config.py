@@ -1,21 +1,25 @@
 """
 Training configuration using Python dataclasses.
-Loaded from YAML and validated here.
+Faithfully loads model, training, optimization, and loss parameters from YAML.
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import List, Optional
+
 import yaml
-import os
 
 
 @dataclass
 class LossConfig:
     l1_weight: float = 1.0
     ssim_weight: float = 0.5
-    sam_weight: float = 0.3
-    perceptual_weight: float = 0.1
+    sam_weight: float = 0.2
+    edge_weight: float = 0.15
+    perceptual_weight: float = 0.0
     use_perceptual: bool = False
+    adversarial_weight: float = 0.05
+    use_adversarial: bool = False
 
 
 @dataclass
@@ -30,6 +34,8 @@ class TrainingConfig:
     in_channels: int = 3
     features: List[int] = field(default_factory=lambda: [32, 64, 128, 256])
     dropout: float = 0.2
+    embed_dim: int = 128
+    num_heads: int = 4
 
     # Training
     batch_size: int = 8
@@ -38,10 +44,11 @@ class TrainingConfig:
     learning_rate: float = 0.0002
     weight_decay: float = 0.0001
     gradient_clip: float = 1.0
+    mixed_precision: bool = True
 
     # Scheduler
     scheduler: str = "cosine"
-    warmup_epochs: int = 5
+    warmup_epochs: int = 3
 
     # Early stopping
     early_stopping_patience: int = 10
@@ -65,38 +72,46 @@ class TrainingConfig:
 
 
 def load_training_config(yaml_path: Optional[str] = None) -> TrainingConfig:
-    """Load config from YAML, fall back to defaults."""
+    """Load config from YAML, falling back to sensible defaults."""
     config = TrainingConfig()
 
     if yaml_path and os.path.exists(yaml_path):
         with open(yaml_path, "r") as f:
-            data = yaml.safe_load(f)
+            data = yaml.safe_load(f) or {}
 
         training = data.get("training", {})
         model = data.get("model", {})
+        logging_cfg = data.get("logging", {})
 
-        # Update from yaml
-        if "batch_size" in training:
-            config.batch_size = training["batch_size"]
-        if "num_epochs" in training:
-            config.num_epochs = training["num_epochs"]
-        if "learning_rate" in training:
-            config.learning_rate = training["learning_rate"]
-        if "weight_decay" in training:
-            config.weight_decay = training["weight_decay"]
-        if "checkpoint_dir" in training:
-            config.checkpoint_dir = training["checkpoint_dir"]
-        if "early_stopping_patience" in training:
-            config.early_stopping_patience = training["early_stopping_patience"]
-        if "features" in model:
-            config.features = model["features"]
-        if "dropout" in model:
-            config.dropout = model["dropout"]
+        for key in [
+            "batch_size", "patch_size", "num_epochs", "learning_rate",
+            "weight_decay", "gradient_clip", "mixed_precision",
+            "scheduler", "warmup_epochs", "checkpoint_dir",
+            "save_every", "early_stopping_patience"
+        ]:
+            if key in training:
+                setattr(config, key, training[key])
+
+        for key in ["features", "dropout", "embed_dim", "num_heads"]:
+            if key in model:
+                setattr(config, key, model[key])
+        if "name" in model:
+            config.model_name = model["name"]
 
         loss_cfg = training.get("loss", {})
         if loss_cfg:
-            config.loss.l1_weight = loss_cfg.get("l1_weight", 1.0)
-            config.loss.ssim_weight = loss_cfg.get("ssim_weight", 0.5)
-            config.loss.sam_weight = loss_cfg.get("sam_weight", 0.3)
+            config.loss.l1_weight = loss_cfg.get("l1_weight", config.loss.l1_weight)
+            config.loss.ssim_weight = loss_cfg.get("ssim_weight", config.loss.ssim_weight)
+            config.loss.sam_weight = loss_cfg.get("sam_weight", config.loss.sam_weight)
+            config.loss.edge_weight = loss_cfg.get("edge_weight", config.loss.edge_weight)
+            config.loss.perceptual_weight = loss_cfg.get("perceptual_weight", config.loss.perceptual_weight)
+            config.loss.use_perceptual = loss_cfg.get(
+                "use_perceptual", config.loss.perceptual_weight > 0 and config.loss.use_perceptual
+            )
+            config.loss.adversarial_weight = loss_cfg.get("adversarial_weight", config.loss.adversarial_weight)
+            config.loss.use_adversarial = bool(loss_cfg.get("use_adversarial", config.loss.use_adversarial))
+
+        if "wandb" in logging_cfg:
+            config.use_wandb = bool(logging_cfg["wandb"])
 
     return config

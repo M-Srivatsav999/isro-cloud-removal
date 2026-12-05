@@ -1,81 +1,33 @@
 """
-Evaluate trained models and run ablation study.
+Evaluate trained models and run ablation study using checkpoint auto-detection.
 
 Usage:
-    python scripts/evaluate.py
     python scripts/evaluate.py --model baseline
+    python scripts/evaluate.py --model hybrid
     python scripts/evaluate.py --ablation
 """
 
+import argparse
 import os
 import sys
-import argparse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
-from src.models.reconstruction.baseline_unet import BaselineReconstructionUNet
-from src.models.reconstruction.hybrid import HybridCloudRemovalModel
-from src.evaluation.evaluator import ModelEvaluator
 from src.evaluation.ablation import run_ablation
-
-
-def load_model(model_type: str, checkpoint_path: str, device: str):
-    """Load model from checkpoint."""
-    if model_type == "baseline":
-        model = BaselineReconstructionUNet(
-            in_channels=3,
-            out_channels=3,
-            features=[32, 64, 128, 256],
-            dropout=0.0
-        )
-    else:
-        model = HybridCloudRemovalModel(
-            optical_channels=3,
-            sar_channels=2,
-            temporal_channels=3,
-            features=[32, 64, 128, 256],
-            embed_dim=128,
-            num_heads=4,
-            dropout=0.0
-        )
-
-    if os.path.exists(checkpoint_path):
-        checkpoint = torch.load(checkpoint_path, map_location=device)
-        model.load_state_dict(checkpoint["model_state"])
-        epoch = checkpoint.get("epoch", "?")
-        print(f"Loaded {model_type} checkpoint from epoch {epoch}")
-    else:
-        print(f"No checkpoint found at {checkpoint_path}")
-        print("Using untrained model for demo purposes.")
-
-    model.eval()
-    return model
+from src.evaluation.evaluator import ModelEvaluator
+from src.models.factory import load_model_from_checkpoint
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--model",
-        type=str,
-        default="baseline",
-        choices=["baseline", "hybrid", "both"]
-    )
-    parser.add_argument(
-        "--ablation",
-        action="store_true",
-        help="Run ablation study comparing all models"
-    )
-    parser.add_argument(
-        "--test_h5",
-        type=str,
-        default="data/processed/splits/test.h5"
-    )
-    parser.add_argument(
-        "--output_dir",
-        type=str,
-        default="data/outputs/evaluation"
-    )
+    parser.add_argument("--model", type=str, default="baseline", choices=["baseline", "hybrid", "both"])
+    parser.add_argument("--ablation", action="store_true", help="Compare baseline vs hybrid")
+    parser.add_argument("--baseline_ckpt", type=str, default="models/checkpoints/baseline_recon/best_model.pt")
+    parser.add_argument("--hybrid_ckpt", type=str, default="models/checkpoints/hybrid_recon/best_model.pt")
+    parser.add_argument("--test_h5", type=str, default="data/processed/splits/test.h5")
+    parser.add_argument("--output_dir", type=str, default="data/outputs/evaluation")
+    parser.add_argument("--fid", action="store_true", help="Compute FID (requires >=2 test samples)")
     return parser.parse_args()
 
 
@@ -93,49 +45,33 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
 
     if args.ablation or args.model == "both":
-        # Load both models for ablation
-        baseline = load_model(
-            "baseline",
-            "models/checkpoints/baseline_recon/best_model.pt",
-            device
-        )
-        hybrid = load_model(
-            "hybrid",
-            "models/checkpoints/hybrid_recon/best_model.pt",
-            device
-        )
-        models = {
-            "baseline_unet": baseline,
-            "hybrid": hybrid
-        }
+        baseline, b_info = load_model_from_checkpoint("baseline", args.baseline_ckpt, device=device)
+        hybrid, h_info = load_model_from_checkpoint("hybrid", args.hybrid_ckpt, device=device)
+        print(f"Baseline loaded={b_info['loaded']} (features={b_info['features']}, epoch={b_info['epoch']})")
+        print(f"Hybrid   loaded={h_info['loaded']} (features={h_info['features']}, epoch={h_info['epoch']})")
+
         run_ablation(
-            models=models,
+            models={"baseline_unet": baseline, "hybrid": hybrid},
             test_h5=args.test_h5,
             output_dir=args.output_dir,
-            device=device
+            device=device,
         )
-
     else:
-        # Evaluate single model
-        checkpoint_map = {
-            "baseline": "models/checkpoints/baseline_recon/best_model.pt",
-            "hybrid":   "models/checkpoints/hybrid_recon/best_model.pt"
-        }
-        model = load_model(args.model, checkpoint_map[args.model], device)
+        ckpt_path = args.baseline_ckpt if args.model == "baseline" else args.hybrid_ckpt
+        model, info = load_model_from_checkpoint(args.model, ckpt_path, device=device)
+        print(f"Loaded={info['loaded']} (features={info['features']}, epoch={info['epoch']})")
 
         evaluator = ModelEvaluator(
             model=model,
             test_h5=args.test_h5,
             output_dir=args.output_dir,
             device=device,
-            model_name=args.model
+            model_name=args.model,
+            use_fid=args.fid,
         )
         evaluator.run(batch_size=4)
 
-    print("\n" + "=" * 60)
-    print("Evaluation complete.")
-    print(f"Results saved to: {args.output_dir}")
-    print("=" * 60)
+    print(f"\nEvaluation complete. Results saved to: {args.output_dir}")
 
 
 if __name__ == "__main__":
